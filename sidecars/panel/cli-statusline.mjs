@@ -24,6 +24,10 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  HELD_BURST_MIN_BASELINE_SAMPLES,
+  HELD_BURST_PACE_MULTIPLIER,
+  HELD_SHARE,
+  MEASUREMENT_VERSION,
   extractLiveActivity,
   extractModelSteps,
   speedMetric,
@@ -31,10 +35,12 @@ import {
   summarizeTtft,
 } from './trajectory-metrics.mjs';
 import {
+  readLocalCliRunningSummaries,
   readLocalSqliteLiveTail,
   readLocalSqliteParentLink,
-  readLocalSqliteTrajectory,
+  readLocalSqliteStatuslineSlice,
   readLocalSummaryIndex,
+  readLocalSummaryParentId,
 } from './backend/cli-sqlite-reader.mjs';
 import { computeSqliteWalSig, withReadOnlySqliteDb } from './backend/sqlite-client.mjs';
 import {
@@ -57,14 +63,33 @@ import {
   normalizeCliStatusLineSlots,
   resolveEffectiveCliStatusLineSlots,
   roundMetric,
-  saveJson,
 } from './backend/config.mjs';
+import { writeJsonAtomicSync } from './backend/fs-atomic.mjs';
 import { computeStepCost, createStepModelResolver } from './backend/model-pricing.mjs';
-import { findRecentStepTokPerSec } from './shared/telemetry-display-rules.mjs';
+import { findRecentStepTokPerSec, medianSpeed } from './shared/telemetry-display-rules.mjs';
 import { normalizePathForWorkspaceMatch } from './shared/workspace-uri.mjs';
 
 const CLI_RUNNING_STALE_MS = 10 * 60 * 1000;
 const SNAPSHOT_LIVE_RUNNING_TTL_MS = 20 * 1000;
+const TRAJ_MEMO_SCHEMA_VERSION = 3;
+const MAX_MEMO_SESSIONS = 8;
+const TAIL_KEEP_STEPS = 24;
+const LIVE_UNSETTLED_GUARD_WINDOW = 64;
+const COLD_BACKFILL_BUDGET_MS = 850;
+const BACKFILL_GEN_CHUNK_SIZE = 400;
+const BACKFILL_STEP_CHUNK_SIZE = 1000;
+const SPEED_EXACT_LIMIT = 512;
+const TPS_CARRY_WINDOW_MS = 120_000;
+const NS_PER_SECOND = 1e9;
+
+const TERMINAL_STEP_STATUSES = new Set([
+  'CORTEX_STEP_STATUS_DONE',
+  'CORTEX_STEP_STATUS_CLEARED',
+  'CORTEX_STEP_STATUS_ERROR',
+  'CORTEX_STEP_STATUS_CANCELED',
+  'CORTEX_STEP_STATUS_CANCELLED',
+  'CORTEX_STEP_STATUS_INTERRUPTED',
+]);
 
 function loadFreshestCliStatusSnapshot(geminiBase) {
   if (String(process.env.USAGE_MONITOR_DATA_DIR || '').trim()) {
@@ -198,6 +223,979 @@ function resolveCliTranscriptPath(cliRoot, cid) {
   return resolveTranscriptPathInLogsDir(join(cliRoot, 'brain', cid, '.system_generated', 'logs'));
 }
 
+function createEmptySqliteAccumulator({ dbPath, bounds, genesisSig }) {
+  return {
+    version: TRAJ_MEMO_SCHEMA_VERSION,
+    complete: false,
+    dbPath,
+    minStepIdx: Number(bounds?.minStepIdx ?? -1),
+    minGenIdx: Number(bounds?.minGenIdx ?? -1),
+    genesisSig: String(genesisSig || ''),
+    settledStepIdx: -1,
+    settledStepSig: '',
+    settledGenIdx: -1,
+    settledGenSig: '',
+    stepCount: 0,
+    totalInputTokens: 0,
+    totalCacheReadTokens: 0,
+    totalOutputTokens: 0,
+    sessionCostUsd: 0,
+    hasPricedStep: false,
+    latestStepCostUsd: null,
+    latestCacheHitPct: null,
+    latestPromptTokens: null,
+    latestContextTokens: 0,
+    latestLimitTokens: 0,
+    hasReportedLimit: false,
+    latestTtft: null,
+    sessionAnomalyCount: 0,
+    latestAnomaly: null,
+    latestModelHint: '',
+    ttftSumSec: 0,
+    ttftSampleCount: 0,
+    speedByModel: {},
+    heldBurstByModel: {},
+    orchestratorExecModels: [],
+    lastExplicitDonor: null,
+    lastExplicitDonorByProvider: {},
+    recentSpeedCarry: [],
+    hasHumanUserTurn: false,
+  };
+}
+
+function cloneSpeedByModel(speedByModel) {
+  const out = {};
+  for (const [k, b] of Object.entries(speedByModel || {})) {
+    if (!b || typeof b !== 'object') continue;
+    out[k] = {
+      count: Number(b.count || 0),
+      exact: Array.isArray(b.exact) ? b.exact.slice() : null,
+      hist10: b.hist10 && typeof b.hist10 === 'object' ? { ...b.hist10 } : null,
+    };
+  }
+  return out;
+}
+
+function cloneSqliteAccumulator(acc) {
+  return {
+    ...acc,
+    latestAnomaly: acc.latestAnomaly ? { ...acc.latestAnomaly } : null,
+    speedByModel: cloneSpeedByModel(acc.speedByModel),
+    heldBurstByModel: cloneSpeedByModel(acc.heldBurstByModel),
+    orchestratorExecModels: Array.isArray(acc.orchestratorExecModels)
+      ? acc.orchestratorExecModels.slice()
+      : [],
+    lastExplicitDonor: acc.lastExplicitDonor ? { ...acc.lastExplicitDonor } : null,
+    lastExplicitDonorByProvider: Object.fromEntries(
+      Object.entries(acc.lastExplicitDonorByProvider || {}).map(([k, v]) => [k, { ...v }])
+    ),
+    recentSpeedCarry: Array.isArray(acc.recentSpeedCarry)
+      ? acc.recentSpeedCarry.map((r) => ({ ...r }))
+      : [],
+  };
+}
+
+function addRateToBucket(speedByModel, modelKey, rate) {
+  if (!(rate > 0) || !Number.isFinite(rate)) return;
+  const key = modelKey || 'unknown';
+  let bucket = speedByModel[key];
+  if (!bucket) {
+    bucket = { count: 0, exact: [], hist10: null };
+    speedByModel[key] = bucket;
+  }
+  if (bucket.exact) {
+    if (bucket.exact.length < SPEED_EXACT_LIMIT) {
+      bucket.exact.push(rate);
+      bucket.count += 1;
+      return;
+    }
+    const hist10 = {};
+    for (const r of bucket.exact) {
+      const bin = String(Math.round(r * 10));
+      hist10[bin] = (hist10[bin] || 0) + 1;
+    }
+    bucket.exact = null;
+    bucket.hist10 = hist10;
+  }
+  if (!bucket.hist10) bucket.hist10 = {};
+  const bin = String(Math.round(rate * 10));
+  bucket.hist10[bin] = (bucket.hist10[bin] || 0) + 1;
+  bucket.count += 1;
+}
+
+function removeRateFromBucket(speedByModel, modelKey, rate) {
+  const bucket = speedByModel[modelKey || 'unknown'];
+  if (!bucket || bucket.count <= 0) return;
+  if (bucket.exact) {
+    const idx = bucket.exact.findIndex((v) => Math.abs(v - rate) < 1e-9);
+    if (idx >= 0) {
+      bucket.exact.splice(idx, 1);
+      bucket.count -= 1;
+    }
+    return;
+  }
+  if (bucket.hist10) {
+    const bin = String(Math.round(rate * 10));
+    const cur = Number(bucket.hist10[bin] || 0);
+    if (cur > 0) {
+      if (cur === 1) delete bucket.hist10[bin];
+      else bucket.hist10[bin] = cur - 1;
+      bucket.count -= 1;
+    }
+  }
+}
+
+function medianFromHist10(hist10, totalCount) {
+  if (!(totalCount > 0) || !hist10) return null;
+  const entries = Object.entries(hist10)
+    .map(([k, v]) => [Number(k), Number(v)])
+    .filter(([k, v]) => Number.isFinite(k) && v > 0)
+    .sort((a, b) => a[0] - b[0]);
+  if (entries.length === 0) return null;
+  const lowerRank = Math.floor((totalCount - 1) / 2);
+  const upperRank = Math.floor(totalCount / 2);
+  let seen = 0;
+  let lowerVal = null;
+  for (const [bin, cnt] of entries) {
+    seen += cnt;
+    if (seen <= lowerRank) continue;
+    const val = bin / 10;
+    if (lowerVal === null) lowerVal = val;
+    if (seen > upperRank) {
+      return (lowerVal + val) / 2;
+    }
+  }
+  return lowerVal;
+}
+
+function medianFromSpeedBucket(bucket) {
+  if (!bucket || !(bucket.count > 0)) return null;
+  if (bucket.exact) {
+    return medianSpeed(bucket.exact);
+  }
+  return medianFromHist10(bucket.hist10, bucket.count);
+}
+
+function medianAcrossSpeedBuckets(speedByModel) {
+  const buckets = Object.values(speedByModel || {}).filter((b) => b && b.count > 0);
+  if (buckets.length === 0) return null;
+  if (buckets.every((b) => Array.isArray(b.exact))) {
+    const all = [];
+    for (const b of buckets) {
+      for (const r of b.exact) all.push(r);
+    }
+    return medianSpeed(all);
+  }
+  const merged = {};
+  let total = 0;
+  for (const b of buckets) {
+    if (Array.isArray(b.exact)) {
+      for (const r of b.exact) {
+        const bin = String(Math.round(r * 10));
+        merged[bin] = (merged[bin] || 0) + 1;
+        total += 1;
+      }
+    } else if (b.hist10) {
+      for (const [bin, cnt] of Object.entries(b.hist10)) {
+        const n = Number(cnt || 0);
+        if (n > 0) {
+          merged[bin] = (merged[bin] || 0) + n;
+          total += n;
+        }
+      }
+    }
+  }
+  return medianFromHist10(merged, total);
+}
+
+function isRelativeHeldBurstCandidate(step) {
+  if (
+    !step ||
+    step.isImageGenStep ||
+    !(step.totalTokPerSec > 0) ||
+    !(step.decodeDurationSec > 0) ||
+    !(step.nativeTtftSec > 0)
+  ) {
+    return false;
+  }
+  const decodeNs = Math.round(step.decodeDurationSec * NS_PER_SECOND);
+  const ttftNs = Math.round(step.nativeTtftSec * NS_PER_SECOND);
+  return ttftNs > HELD_SHARE * decodeNs;
+}
+
+function isExplicitCompactionDonor(step) {
+  return Boolean(
+    step &&
+      !step.isImageGenStep &&
+      step.modelKey &&
+      step.modelKey !== 'unknown' &&
+      step.modelSource !== 'inferred_compaction' &&
+      step.modelSource !== 'legacy_unverified'
+  );
+}
+
+function makeDonorSnapshot(step) {
+  return {
+    modelKey: String(step.modelKey || ''),
+    responseModel: String(step.responseModel || ''),
+    modelDisplayName: String(step.modelDisplayName || ''),
+    apiProvider: String(step.apiProvider || ''),
+    maxContextBudgetTokens: Number(step.maxContextBudgetTokens || 0),
+  };
+}
+
+function applyPriorCompactionDonors(modelSteps, acc) {
+  if (!Array.isArray(modelSteps) || modelSteps.length === 0) return modelSteps;
+  let lastDonor = acc.lastExplicitDonor;
+  const donorByProv = acc.lastExplicitDonorByProvider || {};
+  return modelSteps.map((step) => {
+    if (!step?.isCompactionStep) return step;
+    const needsModel = !step.modelKey || step.modelKey === 'unknown';
+    const needsUpstream = step.modelSource === 'inferred_compaction' && !step.responseModel;
+    if (!needsModel && !needsUpstream) return step;
+    const prov = String(step.apiProvider || '');
+    const candidates = [
+      ...(prov && donorByProv[prov] ? [donorByProv[prov]] : []),
+      ...(lastDonor ? [lastDonor] : []),
+    ];
+    const donor = candidates.find((cand) => {
+      if (!cand?.modelKey || cand.modelKey === 'unknown') return false;
+      if (!needsModel) return cand.modelKey === step.modelKey && Boolean(cand.responseModel);
+      return true;
+    });
+    if (!donor) return step;
+    const nextModelKey = needsModel ? donor.modelKey : step.modelKey;
+    const nextModelSource = needsModel ? 'inferred_compaction' : step.modelSource;
+    const sameModel = donor.modelKey === nextModelKey;
+    const nextResponseModel = step.responseModel || (sameModel ? donor.responseModel || '' : '');
+    const nextDisplayName = step.modelDisplayName || (sameModel ? donor.modelDisplayName || '' : '');
+    const nextMaxBudget =
+      !step.reportedContextLimitTokens && donor.maxContextBudgetTokens > 0
+        ? donor.maxContextBudgetTokens
+        : step.maxContextBudgetTokens;
+    return {
+      ...step,
+      modelKey: nextModelKey,
+      modelSource: nextModelSource,
+      responseModel: nextResponseModel,
+      modelDisplayName: nextDisplayName,
+      maxContextBudgetTokens: nextMaxBudget,
+    };
+  });
+}
+
+function collectOrchestratorModelsFromGenRecords(acc, genRecords) {
+  const existing = new Set(acc.orchestratorExecModels || []);
+  for (const rec of genRecords || []) {
+    const pc = rec?.gm?.plannerConfig;
+    const execModel = pc?.planExecuteConfig?.executionModel;
+    if (typeof execModel !== 'string' || !execModel.trim()) continue;
+    const cleanExec = execModel.trim();
+    const cleanPlan = String(pc?.planModel || '').trim();
+    if (
+      /orchestrator|MODEL_PLACEHOLDER_M(?:667|681|537)\b/i.test(
+        `${pc?.modelName || ''} ${cleanPlan}`
+      ) ||
+      (cleanPlan && cleanExec !== cleanPlan)
+    ) {
+      existing.add(cleanExec);
+    }
+  }
+  acc.orchestratorExecModels = Array.from(existing);
+}
+
+function foldModelStepsIntoAcc(acc, modelSteps, resolveStepModel) {
+  for (const step of modelSteps) {
+    acc.stepCount += 1;
+    const inTok = Math.max(0, Number(step.inputTokens || 0));
+    const cacheTok = Math.max(0, Number(step.cacheReadTokens || 0));
+    const outTok = Math.max(0, Number(step.outputTokens || 0));
+    const promptTok = inTok + cacheTok;
+
+    acc.totalInputTokens += inTok;
+    acc.totalCacheReadTokens += cacheTok;
+    acc.totalOutputTokens += outTok;
+
+    if (step.anomaly && Number(step.anomaly.count) > 0) {
+      acc.sessionAnomalyCount += Number(step.anomaly.count);
+    }
+
+    const modelInfo = resolveStepModel(step);
+    if (modelInfo?.label || step.modelDisplayName || step.responseModel) {
+      acc.latestModelHint = String(
+        modelInfo?.label || step.modelDisplayName || step.responseModel || ''
+      ).trim();
+    }
+    const stepUsd = computeStepCost(step, modelInfo?.pricing || null);
+    if (stepUsd !== null && Number.isFinite(stepUsd)) {
+      acc.sessionCostUsd += stepUsd;
+      acc.latestStepCostUsd = stepUsd;
+      acc.hasPricedStep = true;
+    } else {
+      acc.latestStepCostUsd = null;
+    }
+
+    if (promptTok > 0) {
+      acc.latestCacheHitPct = +((cacheTok / promptTok) * 100).toFixed(1);
+    }
+    acc.latestPromptTokens = promptTok;
+    if (step.isCompactionStep) {
+      if (Number(step.estimatedContextTokens || 0) > 0) {
+        acc.latestContextTokens = Number(step.estimatedContextTokens);
+      }
+    } else if (promptTok > 0) {
+      acc.latestContextTokens = promptTok + outTok;
+    } else if (Number(step.estimatedContextTokens || 0) > 0) {
+      acc.latestContextTokens = Number(step.estimatedContextTokens);
+    }
+    if (Number(step.reportedContextLimitTokens || 0) > 0) {
+      acc.latestLimitTokens = Number(step.reportedContextLimitTokens);
+      acc.hasReportedLimit = true;
+    } else if (
+      !step.isCompactionStep &&
+      !acc.hasReportedLimit &&
+      Number(step.maxContextBudgetTokens || 0) > 0
+    ) {
+      acc.latestLimitTokens = Number(step.maxContextBudgetTokens);
+    }
+
+    if (!step.isCompactionStep && Number.isFinite(step.ttftSec) && step.ttftSec >= 0) {
+      acc.latestTtft = step.ttftSec;
+    }
+    if (
+      !step.isCompactionStep &&
+      !step.isImageGenStep &&
+      step.measurementVersion === MEASUREMENT_VERSION &&
+      step.isComplete &&
+      Number.isFinite(step.totalDurationSec) &&
+      Number.isFinite(step.nativeTtftSec) &&
+      step.nativeTtftSec >= 0 &&
+      step.nativeTtftSec <= step.totalDurationSec + 0.01
+    ) {
+      acc.ttftSumSec += step.nativeTtftSec;
+      acc.ttftSampleCount += 1;
+    }
+
+    const metric = speedMetric(step);
+    const heldCand = isRelativeHeldBurstCandidate(step);
+    if (!step.isCompactionStep && !step.isImageGenStep && metric.eligible && metric.value > 0) {
+      addRateToBucket(acc.speedByModel, step.modelKey || 'unknown', metric.value);
+      if (heldCand) {
+        addRateToBucket(acc.heldBurstByModel, step.modelKey || 'unknown', metric.value);
+      }
+    }
+
+    if (isExplicitCompactionDonor(step)) {
+      const snap = makeDonorSnapshot(step);
+      acc.lastExplicitDonor = snap;
+      if (snap.apiProvider) {
+        acc.lastExplicitDonorByProvider[snap.apiProvider] = snap;
+      }
+    }
+
+    if (!step.isCompactionStep) {
+      const createdAtMs = Number(step.createdAtMs || 0);
+      acc.recentSpeedCarry.push({
+        createdAtMs,
+        modelKey: String(step.modelKey || ''),
+        responseModel: String(step.responseModel || ''),
+        modelDisplayName: String(step.modelDisplayName || ''),
+        speedValue: metric.value,
+        isCompactionStep: false,
+        isImageGenStep: Boolean(step.isImageGenStep),
+        isHeldBurstCandidate: heldCand,
+      });
+      if (acc.recentSpeedCarry.length > 24) {
+        const cutoffMs = createdAtMs > 0 ? createdAtMs - TPS_CARRY_WINDOW_MS : 0;
+        const trimmed =
+          cutoffMs > 0
+            ? acc.recentSpeedCarry.filter((item) => item.createdAtMs >= cutoffMs)
+            : acc.recentSpeedCarry;
+        acc.recentSpeedCarry = (trimmed.length > 0 ? trimmed : acc.recentSpeedCarry).slice(-24);
+      }
+    }
+
+    if (step.anomaly && Number(step.anomaly.count) > 0) {
+      acc.latestAnomaly = {
+        primaryKind: String(step.anomaly.primaryKind || 'error'),
+        count: Number(step.anomaly.count),
+        severity: step.anomaly.severity === 'danger' ? 'danger' : 'warn',
+        totalDelaySec: Number(step.anomaly.totalDelaySec || 0),
+      };
+    } else {
+      acc.latestAnomaly = null;
+    }
+  }
+}
+
+function finalizeMetricsFromAccumulator(acc, { targetIsWaiting, waitingApproval }) {
+  if (!(acc.stepCount > 0)) {
+    return {
+      found: false,
+      targetIsWaiting: Boolean(targetIsWaiting),
+      waitingApproval: Boolean(waitingApproval),
+    };
+  }
+
+  // Replicate filterRelativeHeldBursts baselines across the full accumulated session
+  const baselineByModel = new Map();
+  for (const [mKey, bucket] of Object.entries(acc.speedByModel || {})) {
+    if (bucket && bucket.count >= HELD_BURST_MIN_BASELINE_SAMPLES) {
+      const med = medianFromSpeedBucket(bucket);
+      if (med > 0) baselineByModel.set(mKey, med);
+    }
+  }
+
+  const heldBurstByModel = acc.heldBurstByModel || {};
+  const hasHeldCandidates = Object.values(heldBurstByModel).some((b) => b && b.count > 0);
+  const filteredSpeedByModel =
+    baselineByModel.size > 0 && hasHeldCandidates
+      ? cloneSpeedByModel(acc.speedByModel)
+      : acc.speedByModel;
+
+  if (baselineByModel.size > 0 && hasHeldCandidates) {
+    for (const [mKey, candBucket] of Object.entries(heldBurstByModel)) {
+      if (!candBucket || !(candBucket.count > 0)) continue;
+      const baseline = baselineByModel.get(mKey);
+      if (!(baseline > 0)) continue;
+      const threshold = HELD_BURST_PACE_MULTIPLIER * baseline;
+      if (Array.isArray(candBucket.exact)) {
+        for (const rate of candBucket.exact) {
+          if (rate > threshold) {
+            removeRateFromBucket(filteredSpeedByModel, mKey, rate);
+          }
+        }
+      } else if (candBucket.hist10) {
+        for (const [bin, cnt] of Object.entries(candBucket.hist10)) {
+          const rate = Number(bin) / 10;
+          const n = Number(cnt || 0);
+          if (n > 0 && rate > threshold) {
+            for (let i = 0; i < n; i += 1) {
+              removeRateFromBucket(filteredSpeedByModel, mKey, rate);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const carryList = (acc.recentSpeedCarry || []).map((item) => {
+    if (!item.isHeldBurstCandidate || !(item.speedValue > 0)) return item;
+    const baseline = baselineByModel.get(item.modelKey || 'unknown');
+    if (baseline > 0 && item.speedValue > HELD_BURST_PACE_MULTIPLIER * baseline) {
+      return { ...item, speedValue: null };
+    }
+    return item;
+  });
+  const latestTps =
+    carryList.length > 0
+      ? roundMetric(
+          findRecentStepTokPerSec(carryList, (item) => item.speedValue, carryList.length - 1)
+        )
+      : null;
+  const avgSpeedRaw = medianAcrossSpeedBuckets(filteredSpeedByModel);
+  const avgTps = avgSpeedRaw != null ? +avgSpeedRaw.toFixed(1) : null;
+  const avgTtft = acc.ttftSampleCount > 0 ? acc.ttftSumSec / acc.ttftSampleCount : null;
+  const totalPromptAll = acc.totalInputTokens + acc.totalCacheReadTokens;
+  const sessionCacheHitPct =
+    totalPromptAll > 0 ? +((acc.totalCacheReadTokens / totalPromptAll) * 100).toFixed(1) : null;
+  const resolvedUsedPct =
+    acc.latestLimitTokens > 0 && acc.latestContextTokens > 0
+      ? Math.min(100, +((acc.latestContextTokens / acc.latestLimitTokens) * 100).toFixed(1))
+      : null;
+
+  return {
+    found: true,
+    stepCount: acc.stepCount,
+    targetIsWaiting: Boolean(targetIsWaiting),
+    waitingApproval: Boolean(waitingApproval),
+    tps: latestTps,
+    avgTps,
+    ttft: acc.latestTtft ?? avgTtft ?? null,
+    stepCost: acc.latestStepCostUsd,
+    sessionCost: acc.hasPricedStep ? acc.sessionCostUsd : null,
+    cacheHitPct: acc.latestCacheHitPct ?? sessionCacheHitPct,
+    latestPromptTokens: acc.latestPromptTokens,
+    sessionTokens: acc.totalInputTokens + acc.totalCacheReadTokens + acc.totalOutputTokens,
+    latestAnomaly: acc.latestAnomaly,
+    sessionAnomalyCount: acc.sessionAnomalyCount,
+    latestModelHint: acc.latestModelHint,
+    hasReportedLimit: acc.hasReportedLimit,
+    usedPct: resolvedUsedPct,
+  };
+}
+
+function chooseSettledPrefix(slice, acc) {
+  const steps = Array.isArray(slice?.steps) ? slice.steps : [];
+  const genRecords = Array.isArray(slice?.genRecords) ? slice.genRecords : [];
+  const bounds = slice?.bounds || { maxStepIdx: -1, maxGenIdx: -1 };
+
+  if (steps.length === 0) {
+    let nextStepIdx = acc.settledStepIdx;
+    let nextStepSig = acc.settledStepSig;
+    let nextGenIdx = acc.settledGenIdx;
+    let nextGenSig = acc.settledGenSig;
+    if (!slice?.reachedEnd) {
+      if (slice.fetchedMaxStepIdx > acc.settledStepIdx && slice.rawLastStepSig) {
+        nextStepIdx = slice.fetchedMaxStepIdx;
+        nextStepSig = slice.rawLastStepSig;
+      }
+      if (slice.fetchedMaxGenIdx > acc.settledGenIdx && slice.rawLastGenSig) {
+        nextGenIdx = slice.fetchedMaxGenIdx;
+        nextGenSig = slice.rawLastGenSig;
+      }
+    }
+    return {
+      commitSteps: [],
+      commitGenRecords: [],
+      tailSteps: [],
+      tailGenRecords: genRecords,
+      newSettledStepIdx: nextStepIdx,
+      newSettledStepSig: nextStepSig,
+      newSettledGenIdx: nextGenIdx,
+      newSettledGenSig: nextGenSig,
+    };
+  }
+
+  let maxAllowedStepIdx = -1;
+  if (slice.reachedEnd) {
+    if (steps.length <= TAIL_KEEP_STEPS) {
+      return {
+        commitSteps: [],
+        commitGenRecords: [],
+        tailSteps: steps,
+        tailGenRecords: genRecords,
+        newSettledStepIdx: acc.settledStepIdx,
+        newSettledStepSig: acc.settledStepSig,
+        newSettledGenIdx: acc.settledGenIdx,
+        newSettledGenSig: acc.settledGenSig,
+      };
+    }
+    maxAllowedStepIdx = steps[steps.length - TAIL_KEEP_STEPS - 1].idx;
+  } else {
+    maxAllowedStepIdx = Math.min(
+      Number(slice.fetchedMaxStepIdx),
+      Number(bounds.maxStepIdx) - TAIL_KEEP_STEPS
+    );
+  }
+
+  const liveGuardFloor = Number(bounds.maxStepIdx) - LIVE_UNSETTLED_GUARD_WINDOW;
+  for (const st of steps) {
+    const isModelOrGenStep =
+      st.stepTypeNum === 15 ||
+      st.stepTypeNum === 23 ||
+      st.stepTypeNum === 91 ||
+      st.type === 'CORTEX_STEP_TYPE_GENERATE_IMAGE';
+    if (
+      isModelOrGenStep &&
+      st.idx > liveGuardFloor &&
+      st.status &&
+      !TERMINAL_STEP_STATUSES.has(st.status)
+    ) {
+      maxAllowedStepIdx = Math.min(maxAllowedStepIdx, st.idx - 1);
+      break;
+    }
+  }
+
+  let commitEndPos = -1;
+  for (let i = steps.length - 1; i >= 0; i -= 1) {
+    if (steps[i].idx <= maxAllowedStepIdx) {
+      commitEndPos = i;
+      break;
+    }
+  }
+
+  // Never split a gen_metadata record across the commit boundary, and never end on a pending error/unresolved checkpoint
+  let hasDonorSoFar = Boolean(acc.lastExplicitDonor);
+  if (!hasDonorSoFar && commitEndPos >= 0) {
+    for (let i = 0; i <= commitEndPos; i += 1) {
+      const m = steps[i]?.metadata;
+      const u = m?.modelUsage || m?.retryInfos?.[0]?.usage;
+      if (steps[i].stepTypeNum !== 23 && (u?.model || m?.generatorModel)) {
+        hasDonorSoFar = true;
+        break;
+      }
+    }
+  }
+
+  let changed = true;
+  while (changed && commitEndPos >= 0) {
+    changed = false;
+    while (
+      commitEndPos >= 0 &&
+      (steps[commitEndPos].stepTypeNum === 17 ||
+        (steps[commitEndPos].stepTypeNum === 23 && !hasDonorSoFar))
+    ) {
+      commitEndPos -= 1;
+      changed = true;
+    }
+    if (commitEndPos < 0) break;
+    const candidateStepIdx = steps[commitEndPos].idx;
+    for (const g of genRecords) {
+      const sArr = g?.gm?.stepIndices;
+      if (!Array.isArray(sArr) || sArr.length === 0) continue;
+      let minS = Infinity;
+      let maxS = -Infinity;
+      for (const sIdx of sArr) {
+        const n = Number(sIdx);
+        if (n < minS) minS = n;
+        if (n > maxS) maxS = n;
+      }
+      if (minS <= candidateStepIdx && maxS > candidateStepIdx) {
+        while (commitEndPos >= 0 && steps[commitEndPos].idx >= minS) {
+          commitEndPos -= 1;
+        }
+        changed = true;
+        break;
+      }
+    }
+  }
+
+  if (commitEndPos < 0) {
+    return {
+      commitSteps: [],
+      commitGenRecords: [],
+      tailSteps: steps,
+      tailGenRecords: genRecords,
+      newSettledStepIdx: acc.settledStepIdx,
+      newSettledStepSig: acc.settledStepSig,
+      newSettledGenIdx: acc.settledGenIdx,
+      newSettledGenSig: acc.settledGenSig,
+    };
+  }
+
+  const commitSteps = steps.slice(0, commitEndPos + 1);
+  const tailSteps = steps.slice(commitEndPos + 1);
+  const newSettledStepIdx = commitSteps[commitSteps.length - 1].idx;
+  const newSettledStepSig = commitSteps[commitSteps.length - 1].watermarkSig;
+
+  let commitGenEnd = -1;
+  for (let i = 0; i < genRecords.length; i += 1) {
+    const sArr = genRecords[i]?.gm?.stepIndices || [];
+    const crossesBoundary = sArr.some((sIdx) => Number(sIdx) > newSettledStepIdx);
+    if (crossesBoundary) break;
+    commitGenEnd = i;
+  }
+  const commitGenRecords = commitGenEnd >= 0 ? genRecords.slice(0, commitGenEnd + 1) : [];
+  const tailGenRecords = commitGenEnd >= 0 ? genRecords.slice(commitGenEnd + 1) : genRecords;
+
+  let newSettledGenIdx = acc.settledGenIdx;
+  let newSettledGenSig = acc.settledGenSig;
+  if (commitGenRecords.length > 0) {
+    const lastG = commitGenRecords[commitGenRecords.length - 1];
+    newSettledGenIdx = lastG.idx;
+    newSettledGenSig = lastG.sig;
+  } else if (tailGenRecords.length === 0 && !slice.reachedEnd && slice.fetchedMaxGenIdx > acc.settledGenIdx && slice.rawLastGenSig) {
+    newSettledGenIdx = slice.fetchedMaxGenIdx;
+    newSettledGenSig = slice.rawLastGenSig;
+  }
+
+  return {
+    commitSteps,
+    commitGenRecords,
+    tailSteps,
+    tailGenRecords,
+    newSettledStepIdx,
+    newSettledStepSig,
+    newSettledGenIdx,
+    newSettledGenSig,
+  };
+}
+
+function loadMemoStore(cliTrajMemoFile) {
+  const raw = loadJson(cliTrajMemoFile, null);
+  if (!raw || typeof raw !== 'object') {
+    return { version: TRAJ_MEMO_SCHEMA_VERSION, sessions: {}, otherWaiting: {} };
+  }
+  if (raw.version === TRAJ_MEMO_SCHEMA_VERSION && raw.sessions && typeof raw.sessions === 'object') {
+    return {
+      version: TRAJ_MEMO_SCHEMA_VERSION,
+      sessions: raw.sessions,
+      otherWaiting:
+        raw.otherWaiting && typeof raw.otherWaiting === 'object' ? raw.otherWaiting : {},
+    };
+  }
+  return {
+    version: TRAJ_MEMO_SCHEMA_VERSION,
+    sessions: {},
+    otherWaiting:
+      raw.otherWaiting && typeof raw.otherWaiting === 'object' ? raw.otherWaiting : {},
+  };
+}
+
+function saveMemoStoreSession(cliTrajMemoFile, cidKey, sessionEntry, otherWaitingPatch) {
+  const latest = loadMemoStore(cliTrajMemoFile);
+  const nextSessions = { ...latest.sessions };
+  if (cidKey && sessionEntry) {
+    nextSessions[cidKey] = {
+      ...sessionEntry,
+      updatedAtMs: Date.now(),
+    };
+  }
+  const keys = Object.keys(nextSessions);
+  if (keys.length > MAX_MEMO_SESSIONS) {
+    keys
+      .sort((a, b) => Number(nextSessions[b]?.updatedAtMs || 0) - Number(nextSessions[a]?.updatedAtMs || 0))
+      .slice(MAX_MEMO_SESSIONS)
+      .forEach((staleKey) => {
+        delete nextSessions[staleKey];
+      });
+  }
+  try {
+    writeJsonAtomicSync(
+      cliTrajMemoFile,
+      {
+        version: TRAJ_MEMO_SCHEMA_VERSION,
+        sessions: nextSessions,
+        otherWaiting: {
+          ...latest.otherWaiting,
+          ...(otherWaitingPatch || {}),
+        },
+      },
+      { indent: 0 }
+    );
+  } catch {
+    // 忽略状态栏缓存写入异常，确保永不阻断输出
+  }
+}
+
+function computeSqliteMetricsIncrementally({
+  dbPath,
+  targetCid,
+  prevSessionMemo,
+  timeBudgetMs = COLD_BACKFILL_BUDGET_MS,
+}) {
+  const resolveStepModel = createStepModelResolver(new Map());
+  const startMs = Date.now();
+
+  let acc =
+    prevSessionMemo?.acc &&
+    prevSessionMemo.acc.version === TRAJ_MEMO_SCHEMA_VERSION &&
+    prevSessionMemo.acc.dbPath === dbPath
+      ? cloneSqliteAccumulator(prevSessionMemo.acc)
+      : null;
+
+  let parentConversationId = '';
+  let rootConversationId = '';
+
+  const buildVerifyWatermark = (curAcc) =>
+    curAcc
+      ? {
+          minStepIdx: curAcc.minStepIdx,
+          settledStepIdx: curAcc.settledStepIdx,
+          settledStepSig: curAcc.settledStepSig,
+          minGenIdx: curAcc.minGenIdx,
+          settledGenIdx: curAcc.settledGenIdx,
+          settledGenSig: curAcc.settledGenSig,
+          genesisSig: curAcc.genesisSig,
+        }
+      : null;
+
+  const isColdOrBackfilling = !acc || !acc.complete;
+  const maxChunks = isColdOrBackfilling ? 64 : 8;
+
+  for (let chunk = 0; chunk < maxChunks; chunk += 1) {
+    const useChunkLimits = !acc || !acc.complete;
+    const slice = readLocalSqliteStatuslineSlice(dbPath, {
+      cascadeId: targetCid,
+      afterStepIdx: acc ? acc.settledStepIdx : -1,
+      afterGenIdx: acc ? acc.settledGenIdx : -1,
+      genLimit: useChunkLimits ? BACKFILL_GEN_CHUNK_SIZE : 0,
+      stepLimit: useChunkLimits ? BACKFILL_STEP_CHUNK_SIZE : 0,
+      payloadTailCount: 16,
+      includeLastBreakdown: true,
+      verifyWatermark: buildVerifyWatermark(acc),
+    });
+    if (!slice) return null;
+    if (!parentConversationId && slice.parentConversationId) {
+      parentConversationId = slice.parentConversationId;
+    }
+    if (!rootConversationId && slice.rootConversationId) {
+      rootConversationId = slice.rootConversationId;
+    }
+
+    if (slice.validWatermark === false) {
+      // DB was truncated, rewound, or replaced: discard stale accumulator and restart cleanly
+      acc = null;
+      continue;
+    }
+    if (slice.empty) {
+      return {
+        empty: true,
+        parentConversationId,
+        rootConversationId,
+        acc: null,
+        metrics: null,
+      };
+    }
+
+    if (!acc) {
+      acc = createEmptySqliteAccumulator({
+        dbPath,
+        bounds: slice.bounds,
+        genesisSig: slice.genesisSig,
+      });
+    } else if (acc.minGenIdx < 0 && slice.bounds.minGenIdx >= 0) {
+      acc.minGenIdx = slice.bounds.minGenIdx;
+    }
+
+    // Guard against out-of-order late gen_metadata referencing an already-settled step
+    const hasOutOfOrderGen =
+      acc.settledStepIdx >= 0 &&
+      slice.genRecords.some((g) =>
+        (g?.gm?.stepIndices || []).some((sIdx) => Number(sIdx) <= acc.settledStepIdx)
+      );
+    if (hasOutOfOrderGen) {
+      acc = null;
+      continue;
+    }
+
+    if (!acc.hasHumanUserTurn) {
+      for (const st of slice.steps) {
+        if (st.stepTypeNum === 14 || st.type === 'CORTEX_STEP_TYPE_USER_INPUT') {
+          acc.hasHumanUserTurn = true;
+          break;
+        }
+      }
+    }
+
+    const split = chooseSettledPrefix(slice, acc);
+    if (split.commitSteps.length > 0 || split.commitGenRecords.length > 0) {
+      collectOrchestratorModelsFromGenRecords(acc, split.commitGenRecords);
+      const commitModelSteps = applyPriorCompactionDonors(
+        extractModelSteps(
+          split.commitSteps,
+          split.commitGenRecords.map((g) => g.gm),
+          {
+            skipHeldBurstFilter: true,
+            initialOrchestratorExecModels: acc.orchestratorExecModels,
+            hasHumanUserTurnHint: acc.hasHumanUserTurn,
+          }
+        ),
+        acc
+      );
+      foldModelStepsIntoAcc(acc, commitModelSteps, resolveStepModel);
+    }
+
+    const prevStepIdx = acc.settledStepIdx;
+    const prevGenIdx = acc.settledGenIdx;
+    acc.settledStepIdx = split.newSettledStepIdx;
+    acc.settledStepSig = split.newSettledStepSig;
+    acc.settledGenIdx = split.newSettledGenIdx;
+    acc.settledGenSig = split.newSettledGenSig;
+
+    if (slice.reachedEnd) {
+      acc.complete = true;
+      const tailRawSteps = split.tailSteps;
+      const liveSourceSteps =
+        tailRawSteps.length > 0 ? tailRawSteps : split.commitSteps.slice(-16);
+      const targetLiveAct = extractLiveActivity(liveSourceSteps, true);
+      const targetIsWaiting = Boolean(
+        targetLiveAct?.phase === 'waiting' || targetLiveAct?.waitingApproval
+      );
+      const waitingApproval = Boolean(targetLiveAct?.waitingApproval);
+
+      const overlayAcc = cloneSqliteAccumulator(acc);
+      collectOrchestratorModelsFromGenRecords(overlayAcc, split.tailGenRecords);
+      const tailModelSteps = applyPriorCompactionDonors(
+        extractModelSteps(
+          tailRawSteps,
+          split.tailGenRecords.map((g) => g.gm),
+          {
+            skipHeldBurstFilter: true,
+            initialOrchestratorExecModels: overlayAcc.orchestratorExecModels,
+            hasHumanUserTurnHint: overlayAcc.hasHumanUserTurn,
+          }
+        ),
+        overlayAcc
+      );
+      foldModelStepsIntoAcc(overlayAcc, tailModelSteps, resolveStepModel);
+      const metrics = finalizeMetricsFromAccumulator(overlayAcc, {
+        targetIsWaiting,
+        waitingApproval,
+      });
+      return {
+        empty: false,
+        complete: true,
+        parentConversationId,
+        rootConversationId,
+        acc,
+        metrics,
+      };
+    }
+
+    const madeProgress =
+      acc.settledStepIdx > prevStepIdx || acc.settledGenIdx > prevGenIdx;
+    if (!madeProgress || Date.now() - startMs >= timeBudgetMs) {
+      break;
+    }
+  }
+
+  // Time budget reached while cold-backfilling a very large DB:
+  // serve exact live-tail metrics immediately and continue backfilling on subsequent ticks.
+  const tailSlice = readLocalSqliteStatuslineSlice(dbPath, {
+    cascadeId: targetCid,
+    tailOnly: true,
+    tailStepLimit: 64,
+    tailGenLimit: 48,
+    payloadTailCount: 16,
+    includeLastBreakdown: true,
+  });
+  if (!tailSlice || tailSlice.empty) {
+    return {
+      empty: true,
+      complete: false,
+      parentConversationId,
+      rootConversationId,
+      acc,
+      metrics: null,
+    };
+  }
+  const targetLiveAct = extractLiveActivity(tailSlice.steps, true);
+  const targetIsWaiting = Boolean(
+    targetLiveAct?.phase === 'waiting' || targetLiveAct?.waitingApproval
+  );
+  const waitingApproval = Boolean(targetLiveAct?.waitingApproval);
+  const tailAcc = createEmptySqliteAccumulator({
+    dbPath,
+    bounds: tailSlice.bounds,
+    genesisSig: tailSlice.genesisSig,
+  });
+  collectOrchestratorModelsFromGenRecords(tailAcc, tailSlice.genRecords);
+  const tailModelSteps = extractModelSteps(
+    tailSlice.steps,
+    tailSlice.genRecords.map((g) => g.gm),
+    {
+      skipHeldBurstFilter: true,
+      initialOrchestratorExecModels: tailAcc.orchestratorExecModels,
+      hasHumanUserTurnHint: Boolean(acc?.hasHumanUserTurn),
+    }
+  );
+  foldModelStepsIntoAcc(tailAcc, tailModelSteps, resolveStepModel);
+  const tailMetrics = finalizeMetricsFromAccumulator(tailAcc, {
+    targetIsWaiting,
+    waitingApproval,
+  });
+  return {
+    empty: false,
+    complete: false,
+    parentConversationId: parentConversationId || tailSlice.parentConversationId || '',
+    rootConversationId: rootConversationId || tailSlice.rootConversationId || '',
+    acc,
+    metrics: tailMetrics.found
+      ? {
+          ...tailMetrics,
+          // Avoid reporting partial cumulative session totals while historical backfill is still running
+          stepCount: null,
+          avgTps: null,
+          sessionCost: null,
+          sessionTokens: null,
+          sessionAnomalyCount: null,
+        }
+      : tailMetrics,
+  };
+}
+
 /**
  * 解析当前 CLI 窗口对应的本地 `.db`（或降级 `.pb` + `transcript.jsonl`）会话轨迹并计算最新测速、延迟、缓存与成本指标。
  *
@@ -207,25 +1205,23 @@ export function resolveCliLocalSessionMetrics({
   cliRoot,
   stdinData = null,
   nowMs = Date.now(),
+  timeBudgetMs = COLD_BACKFILL_BUDGET_MS,
 }) {
   const convDir = join(cliRoot, 'conversations');
-  const summariesMap = existsSync(cliRoot) ? readLocalSummaryIndex([cliRoot]) : new Map();
+  const runningSummary = existsSync(cliRoot)
+    ? readLocalCliRunningSummaries(cliRoot, { nowMs, staleWindowMs: CLI_RUNNING_STALE_MS })
+    : { available: false, runningRootCount: 0, runningSubCount: 0, freshRunningRootIds: [] };
 
-  let runningRootCount = 0;
-  let runningSubCount = 0;
-  const freshRunningRootIds = [];
-  for (const [cidKey, summary] of summariesMap.entries()) {
-    const isFreshRunning =
-      summary.status === 'CASCADE_RUN_STATUS_RUNNING' &&
-      summary.lastModifiedMs > 0 &&
-      nowMs - summary.lastModifiedMs <= CLI_RUNNING_STALE_MS;
-    if (!isFreshRunning) continue;
-    if (summary.parentConversationId) runningSubCount += 1;
-    else {
-      runningRootCount += 1;
-      freshRunningRootIds.push(String(cidKey || '').toLowerCase());
+  const runningRootCount = runningSummary.runningRootCount;
+  const runningSubCount = runningSummary.runningSubCount;
+  const freshRunningRootIds = runningSummary.freshRunningRootIds;
+  let lazySummariesMap = null;
+  const getLazySummariesMap = () => {
+    if (!lazySummariesMap) {
+      lazySummariesMap = existsSync(cliRoot) ? readLocalSummaryIndex([cliRoot]) : new Map();
     }
-  }
+    return lazySummariesMap;
+  };
 
   if (!existsSync(convDir)) {
     return {
@@ -254,6 +1250,7 @@ export function resolveCliLocalSessionMetrics({
   let dbPath = targetCid ? join(convDir, `${targetCid}.db`) : '';
   let pbPath = targetCid ? join(convDir, `${targetCid}.pb`) : '';
   if (!targetCid || (!existsSync(dbPath) && !existsSync(pbPath))) {
+    const summariesMap = getLazySummariesMap();
     let candidates = [];
     try {
       const byCid = new Map();
@@ -321,7 +1318,9 @@ export function resolveCliLocalSessionMetrics({
       }
     }
   } else {
-    const summaryParent = summariesMap.get(targetCid)?.parentConversationId || '';
+    const summaryParent =
+      (lazySummariesMap ? lazySummariesMap.get(targetCid)?.parentConversationId : '') ||
+      readLocalSummaryParentId(cliRoot, targetCid);
     if (summaryParent) {
       const rootDb = join(convDir, `${summaryParent}.db`);
       const rootPb = join(convDir, `${summaryParent}.pb`);
@@ -370,11 +1369,9 @@ export function resolveCliLocalSessionMetrics({
   const effectiveDataDir = String(process.env.USAGE_MONITOR_DATA_DIR || '').trim() || DATA_DIR;
   const cliTrajMemoFile = join(effectiveDataDir, 'cli-statusline-traj-memo.json');
   const combinedSig = [walInfo.sig, fallbackSigPart].filter(Boolean).join('~');
-  const prevMemo = combinedSig ? loadJson(cliTrajMemoFile, null) : null;
-  const prevOtherCache =
-    prevMemo && typeof prevMemo.otherWaiting === 'object' && prevMemo.otherWaiting !== null
-      ? prevMemo.otherWaiting
-      : {};
+  const memoStore = combinedSig ? loadMemoStore(cliTrajMemoFile) : { sessions: {}, otherWaiting: {} };
+  const prevSessionMemo = targetLower ? memoStore.sessions[targetLower] || null : null;
+  const prevOtherCache = memoStore.otherWaiting || {};
   const nextOtherCache = {};
   let memoDirty = false;
 
@@ -414,21 +1411,20 @@ export function resolveCliLocalSessionMetrics({
     }
   }
 
-  const targetMemoKey = combinedSig ? `v2::${targetCid}::${combinedSig}` : '';
+  const targetMemoKey = combinedSig ? `v3::${targetCid}::${combinedSig}` : '';
+  const memoHitComplete =
+    !prevSessionMemo?.acc || prevSessionMemo.acc.complete === true;
   if (
     targetMemoKey &&
-    prevMemo?.targetKey === targetMemoKey &&
-    prevMemo?.metrics &&
-    typeof prevMemo.metrics === 'object'
+    memoHitComplete &&
+    prevSessionMemo?.targetKey === targetMemoKey &&
+    prevSessionMemo?.metrics &&
+    typeof prevSessionMemo.metrics === 'object'
   ) {
     if (memoDirty) {
-      saveJson(cliTrajMemoFile, {
-        targetKey: targetMemoKey,
-        metrics: prevMemo.metrics,
-        otherWaiting: { ...prevOtherCache, ...nextOtherCache },
-      });
+      saveMemoStoreSession(cliTrajMemoFile, targetLower, prevSessionMemo, nextOtherCache);
     }
-    const m = prevMemo.metrics;
+    const m = prevSessionMemo.metrics;
     if (!m.found) {
       return {
         found: false,
@@ -473,52 +1469,126 @@ export function resolveCliLocalSessionMetrics({
     };
   }
 
-  let traj = walInfo.exists
-    ? readLocalSqliteTrajectory(dbPath, {
-        cascadeId: targetCid,
-        isRunning: targetIsRunning,
+  let sqliteRes = walInfo.exists
+    ? computeSqliteMetricsIncrementally({
+        dbPath,
+        targetCid,
+        prevSessionMemo,
+        timeBudgetMs,
       })
     : null;
-  if (traj?.parentConversationId) {
-    const rootCid = traj.rootConversationId || traj.parentConversationId;
+  if (sqliteRes?.parentConversationId) {
+    const rootCid = sqliteRes.rootConversationId || sqliteRes.parentConversationId;
     const rootDb = join(convDir, `${rootCid}.db`);
     const rootPb = join(convDir, `${rootCid}.pb`);
     if (rootCid && rootCid !== targetCid) {
       if (existsSync(rootDb)) {
-        const rootTraj = readLocalSqliteTrajectory(rootDb, { isRunning: true });
-        if (rootTraj) {
+        const rootLower = String(rootCid).toLowerCase();
+        const rootRes = computeSqliteMetricsIncrementally({
+          dbPath: rootDb,
+          targetCid: rootCid,
+          prevSessionMemo: memoStore.sessions[rootLower] || null,
+          timeBudgetMs,
+        });
+        if (rootRes && !rootRes.empty) {
           targetCid = rootCid;
           dbPath = rootDb;
           pbPath = rootPb;
-          traj = rootTraj;
+          sqliteRes = rootRes;
         } else if (existsSync(rootPb) || resolveCliTranscriptPath(cliRoot, rootCid)) {
           targetCid = rootCid;
           dbPath = rootDb;
           pbPath = rootPb;
-          traj = null;
+          sqliteRes = null;
         }
       } else if (existsSync(rootPb) || resolveCliTranscriptPath(cliRoot, rootCid)) {
         targetCid = rootCid;
         dbPath = rootDb;
         pbPath = rootPb;
-        traj = null;
+        sqliteRes = null;
       }
     }
   }
-  if (!traj || !Array.isArray(traj.steps) || traj.steps.length === 0) {
-    const fallbackTranscriptPath = resolveCliTranscriptPath(cliRoot, targetCid);
-    traj = fallbackTranscriptPath
-      ? buildTranscriptFallbackTrajectory(fallbackTranscriptPath, targetCid)
-      : null;
+
+  if (sqliteRes && !sqliteRes.empty && sqliteRes.metrics) {
+    const m = sqliteRes.metrics;
+    const resolvedTargetLower = String(targetCid || '').toLowerCase();
+    const resolvedTargetIsRunning = freshRunningRootIds.includes(resolvedTargetLower);
+    const resolvedTargetMemoKey =
+      resolvedTargetLower === targetLower && sqliteRes.complete ? targetMemoKey : '';
+    if (resolvedTargetLower && (resolvedTargetMemoKey || sqliteRes.acc)) {
+      saveMemoStoreSession(
+        cliTrajMemoFile,
+        resolvedTargetLower,
+        {
+          targetKey: resolvedTargetMemoKey,
+          metrics: m,
+          acc: sqliteRes.acc || null,
+        },
+        nextOtherCache
+      );
+    }
+    const targetWaitingApprovalFresh = Boolean(
+      m.waitingApproval && dbMtimeMs > 0 && nowMs - dbMtimeMs <= CLI_RUNNING_STALE_MS
+    );
+    if (!m.found) {
+      return {
+        found: false,
+        cascadeId: targetCid,
+        dbMtimeMs,
+        runningRootCount,
+        runningSubCount,
+        targetIsRunning: resolvedTargetIsRunning,
+        targetIsWaiting: Boolean(m.targetIsWaiting),
+        targetWaitingApprovalFresh,
+        otherLocalWaiting,
+      };
+    }
+    return {
+      found: true,
+      cascadeId: targetCid,
+      dbMtimeMs,
+      stepCount: m.stepCount,
+      runningRootCount,
+      runningSubCount,
+      targetIsRunning: resolvedTargetIsRunning,
+      targetIsWaiting: Boolean(m.targetIsWaiting),
+      targetWaitingApprovalFresh,
+      otherLocalWaiting,
+      tps: m.tps,
+      avgTps: m.avgTps,
+      ttft: m.ttft,
+      stepCost: m.stepCost,
+      sessionCost: m.sessionCost,
+      cacheHitPct: m.cacheHitPct,
+      latestPromptTokens: m.latestPromptTokens,
+      sessionTokens: m.sessionTokens,
+      latestAnomaly: m.latestAnomaly,
+      sessionAnomalyCount: m.sessionAnomalyCount,
+      latestModelHint: m.latestModelHint,
+      hasReportedLimit: m.hasReportedLimit,
+      usedPct: m.usedPct,
+    };
   }
+
+  // Fallback for .pb / transcript.jsonl sessions when SQLite DB is absent or empty
+  const fallbackTranscriptPath = resolveCliTranscriptPath(cliRoot, targetCid);
+  const traj = fallbackTranscriptPath
+    ? buildTranscriptFallbackTrajectory(fallbackTranscriptPath, targetCid)
+    : null;
 
   if (!traj || !Array.isArray(traj.steps) || traj.steps.length === 0) {
     if (targetMemoKey) {
-      saveJson(cliTrajMemoFile, {
-        targetKey: targetMemoKey,
-        metrics: { found: false, targetIsWaiting: false, waitingApproval: false },
-        otherWaiting: { ...prevOtherCache, ...nextOtherCache },
-      });
+      saveMemoStoreSession(
+        cliTrajMemoFile,
+        targetLower,
+        {
+          targetKey: targetMemoKey,
+          metrics: { found: false, targetIsWaiting: false, waitingApproval: false },
+          acc: null,
+        },
+        nextOtherCache
+      );
     }
     return {
       found: false,
@@ -547,11 +1617,16 @@ export function resolveCliLocalSessionMetrics({
   const steps = extractModelSteps(traj.steps, traj.generatorMetadata || []);
   if (steps.length === 0) {
     if (targetMemoKey) {
-      saveJson(cliTrajMemoFile, {
-        targetKey: targetMemoKey,
-        metrics: { found: false, targetIsWaiting, waitingApproval },
-        otherWaiting: { ...prevOtherCache, ...nextOtherCache },
-      });
+      saveMemoStoreSession(
+        cliTrajMemoFile,
+        targetLower,
+        {
+          targetKey: targetMemoKey,
+          metrics: { found: false, targetIsWaiting, waitingApproval },
+          acc: null,
+        },
+        nextOtherCache
+      );
     }
     return {
       found: false,
@@ -679,11 +1754,16 @@ export function resolveCliLocalSessionMetrics({
     usedPct: resolvedUsedPct,
   };
   if (targetMemoKey) {
-    saveJson(cliTrajMemoFile, {
-      targetKey: targetMemoKey,
-      metrics: computedMetrics,
-      otherWaiting: { ...prevOtherCache, ...nextOtherCache },
-    });
+    saveMemoStoreSession(
+      cliTrajMemoFile,
+      targetLower,
+      {
+        targetKey: targetMemoKey,
+        metrics: computedMetrics,
+        acc: null,
+      },
+      nextOtherCache
+    );
   }
 
   return {
@@ -938,13 +2018,14 @@ export function buildMergedCliCapsuleContext({
   const hasTelemetry = Boolean(
     stdinData || localMetrics?.found || snapActive
   );
-  const resolvedStepCount = localMetrics?.found
-    ? Number(localMetrics.stepCount || 0)
-    : snapActive?.stepCount != null
-      ? Number(snapActive.stepCount)
-      : stdinData
-        ? 0
-        : undefined;
+  const resolvedStepCount =
+    localMetrics?.found && localMetrics?.stepCount != null && Number.isFinite(Number(localMetrics.stepCount))
+      ? Number(localMetrics.stepCount)
+      : snapActive?.stepCount != null
+        ? Number(snapActive.stepCount)
+        : stdinData
+          ? 0
+          : undefined;
 
   return {
     hasTelemetry,

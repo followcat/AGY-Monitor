@@ -1039,9 +1039,13 @@ export function estimateImageGenStepUsage(step, hasGeneratedResult = true) {
   };
 }
 
-export function extractModelSteps(rawSteps = [], generatorMetadata = []) {
+export function extractModelSteps(rawSteps = [], generatorMetadata = [], options = {}) {
   const genByStep = new Map();
-  const orchestratorExecModels = new Set();
+  const orchestratorExecModels = new Set(
+    Array.isArray(options?.initialOrchestratorExecModels)
+      ? options.initialOrchestratorExecModels.filter((m) => typeof m === 'string' && m.trim())
+      : []
+  );
   const collectOrchestratorExecModel = (pc) => {
     const execModel = pc?.planExecuteConfig?.executionModel;
     if (typeof execModel !== 'string' || !execModel.trim()) {
@@ -1103,7 +1107,7 @@ export function extractModelSteps(rawSteps = [], generatorMetadata = []) {
     return Boolean(step.userInput && typeof step.userInput === 'object');
   };
 
-  const hasHumanUserTurn = rawSteps.some(isUserTurnBoundary);
+  const hasHumanUserTurn = Boolean(options?.hasHumanUserTurnHint) || rawSteps.some(isUserTurnBoundary);
 
   const isSystemWakeupBoundary = (step) => {
     if (hasHumanUserTurn || !step || typeof step !== 'object') return false;
@@ -1710,7 +1714,8 @@ export function extractModelSteps(rawSteps = [], generatorMetadata = []) {
     }
   }
 
-  return filterRelativeHeldBursts(inferCompactionStepModels(result));
+  const inferred = inferCompactionStepModels(result);
+  return options?.skipHeldBurstFilter ? inferred : filterRelativeHeldBursts(inferred);
 }
 
 /**

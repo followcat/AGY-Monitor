@@ -792,6 +792,244 @@ export function readLocalSummaryIndex(productRoots) {
   return readLocalSummarySnapshot(productRoots).byId;
 }
 
+/**
+ * 轻量读取单个 CLI 根目录 `conversation_summaries.db` 中当前处于运行态的会话计数与 ID，
+ * 避免 `cli-statusline.mjs` 在每次刷新时全表扫描并解码数千条历史会话的 `raw_summary` BLOB。
+ *
+ * @param {string} cliRoot
+ * @param {{ nowMs?: number, staleWindowMs?: number }} [options={}]
+ * @returns {{ available: boolean, runningRootCount: number, runningSubCount: number, freshRunningRootIds: string[] }}
+ */
+export function readLocalCliRunningSummaries(
+  cliRoot,
+  { nowMs = Date.now(), staleWindowMs = 10 * 60 * 1000 } = {}
+) {
+  const emptyRes = {
+    available: false,
+    runningRootCount: 0,
+    runningSubCount: 0,
+    freshRunningRootIds: [],
+  };
+  if (!cliRoot) return emptyRes;
+  const dbPath = join(cliRoot, 'conversation_summaries.db');
+  const walInfo = computeSqliteWalSig(dbPath);
+  if (!walInfo.exists) return emptyRes;
+  const DatabaseSync = getNodeSqliteDatabaseSync();
+  if (!DatabaseSync) return emptyRes;
+
+  const rootName = basename(cliRoot).toLowerCase();
+  const byId = new Map();
+  try {
+    withReadOnlySqliteDb(dbPath, (db) => {
+      const fetchCandidateRows = () => {
+        try {
+          const activeRows = db
+            .prepare(
+              `SELECT
+                 conversation_id,
+                 status,
+                 parent_conversation_id,
+                 not_fully_idle,
+                 killed,
+                 last_modified_time,
+                 app_data_dir,
+                 raw_summary
+               FROM conversation_summaries
+               WHERE (killed IS NULL OR killed = 0)
+                 AND (status = 'CASCADE_RUN_STATUS_RUNNING' OR not_fully_idle > 0)`
+            )
+            .all();
+          const recentRows = db
+            .prepare(
+              `SELECT
+                 conversation_id,
+                 status,
+                 parent_conversation_id,
+                 not_fully_idle,
+                 killed,
+                 last_modified_time,
+                 app_data_dir,
+                 raw_summary
+               FROM conversation_summaries
+               ORDER BY last_modified_time DESC
+               LIMIT 48`
+            )
+            .all();
+          return [...(activeRows || []), ...(recentRows || [])];
+        } catch {
+          const activeRows = db
+            .prepare(
+              `SELECT
+                 conversation_id,
+                 status,
+                 parent_conversation_id,
+                 not_fully_idle,
+                 killed,
+                 last_modified_time,
+                 app_data_dir
+               FROM conversation_summaries
+               WHERE (killed IS NULL OR killed = 0)
+                 AND (status = 'CASCADE_RUN_STATUS_RUNNING' OR not_fully_idle > 0)`
+            )
+            .all();
+          const recentRows = db
+            .prepare(
+              `SELECT
+                 conversation_id,
+                 status,
+                 parent_conversation_id,
+                 not_fully_idle,
+                 killed,
+                 last_modified_time,
+                 app_data_dir
+               FROM conversation_summaries
+               ORDER BY last_modified_time DESC
+               LIMIT 48`
+            )
+            .all();
+          return [...(activeRows || []), ...(recentRows || [])];
+        }
+      };
+
+      const rows = fetchCandidateRows();
+      for (const row of rows) {
+        const cidLower = String(row?.conversation_id || '').trim().toLowerCase();
+        if (!cidLower) continue;
+
+        let decoded = null;
+        if (row?.raw_summary) {
+          try {
+            decoded = decodeProtoCascadeTrajectorySummary(row.raw_summary);
+          } catch {
+            decoded = null;
+          }
+        }
+
+        const appDataDir = String(row?.app_data_dir || '').trim().toLowerCase();
+        const isNativeRootRow = Boolean(appDataDir && appDataDir === rootName);
+        const sqlLastMod = normalizeSqliteIsoTime(row?.last_modified_time);
+        const createdTime = String(
+          decoded?.createdTime || decoded?.trajectoryMetadata?.createdAt || ''
+        );
+        const lastModifiedTime = String(decoded?.lastModifiedTime || sqlLastMod || createdTime || '');
+        const lastModifiedMs = parseIsoMs(lastModifiedTime);
+        const rawStatus = String(decoded?.status || row?.status || '').trim();
+        const killed = Boolean(decoded?.killed ?? Number(row?.killed));
+        const notFullyIdle = Boolean(decoded?.notFullyIdle ?? Number(row?.not_fully_idle) > 0);
+        const isRunning =
+          !killed &&
+          (rawStatus === 'CASCADE_RUN_STATUS_RUNNING' ||
+            (notFullyIdle && rawStatus !== 'CASCADE_RUN_STATUS_IDLE'));
+        const effectiveStatus = isRunning
+          ? 'CASCADE_RUN_STATUS_RUNNING'
+          : rawStatus || 'CASCADE_RUN_STATUS_IDLE';
+        const parentConversationId = String(
+          decoded?.trajectoryMetadata?.parentConversationId || row?.parent_conversation_id || ''
+        )
+          .trim()
+          .toLowerCase();
+
+        const entry = {
+          status: effectiveStatus,
+          parentConversationId,
+          lastModifiedMs,
+          isNativeRootRow,
+        };
+        const prev = byId.get(cidLower);
+        if (
+          !prev ||
+          (entry.isNativeRootRow && !prev.isNativeRootRow) ||
+          (entry.isNativeRootRow === prev.isNativeRootRow &&
+            entry.lastModifiedMs >= prev.lastModifiedMs)
+        ) {
+          byId.set(cidLower, entry);
+        }
+      }
+    });
+  } catch {
+    return emptyRes;
+  }
+
+  let runningRootCount = 0;
+  let runningSubCount = 0;
+  const freshRunningRootIds = [];
+  for (const [cidKey, summary] of byId.entries()) {
+    const isFreshRunning =
+      summary.status === 'CASCADE_RUN_STATUS_RUNNING' &&
+      summary.lastModifiedMs > 0 &&
+      nowMs - summary.lastModifiedMs <= staleWindowMs;
+    if (!isFreshRunning) continue;
+    if (summary.parentConversationId) runningSubCount += 1;
+    else {
+      runningRootCount += 1;
+      freshRunningRootIds.push(cidKey);
+    }
+  }
+  return {
+    available: true,
+    runningRootCount,
+    runningSubCount,
+    freshRunningRootIds,
+  };
+}
+
+/**
+ * 按主键轻量查询单个会话在 `conversation_summaries.db` 中记录的父会话 ID（零全表扫描）。
+ *
+ * @param {string} cliRoot
+ * @param {string} cascadeId
+ * @returns {string}
+ */
+export function readLocalSummaryParentId(cliRoot, cascadeId) {
+  if (!cliRoot || !cascadeId) return '';
+  const dbPath = join(cliRoot, 'conversation_summaries.db');
+  if (!existsSync(dbPath)) return '';
+  const DatabaseSync = getNodeSqliteDatabaseSync();
+  if (!DatabaseSync) return '';
+
+  const targetCid = String(cascadeId).trim().toLowerCase();
+  try {
+    return (
+      withReadOnlySqliteDb(dbPath, (db) => {
+        let row = null;
+        try {
+          row = db
+            .prepare(
+              'SELECT parent_conversation_id, raw_summary FROM conversation_summaries WHERE lower(conversation_id) = ? LIMIT 1'
+            )
+            .get(targetCid);
+        } catch {
+          row = db
+            .prepare(
+              'SELECT parent_conversation_id FROM conversation_summaries WHERE lower(conversation_id) = ? LIMIT 1'
+            )
+            .get(targetCid);
+        }
+        if (!row) return '';
+        let decodedParent = '';
+        if (row.raw_summary) {
+          try {
+            const decoded = decodeProtoCascadeTrajectorySummary(row.raw_summary);
+            decodedParent = String(decoded?.trajectoryMetadata?.parentConversationId || '')
+              .trim()
+              .toLowerCase();
+          } catch {
+            // 忽略单行摘要解码异常
+          }
+        }
+        return (
+          decodedParent ||
+          String(row.parent_conversation_id || '')
+            .trim()
+            .toLowerCase()
+        );
+      }) || ''
+    );
+  } catch {
+    return '';
+  }
+}
+
 function decodeProtoModelUsageSlice(buf, state, end) {
   const usage = {};
   while (state.off < end) {
@@ -2468,6 +2706,563 @@ export function readLocalSqliteLiveTail(dbFilePath, tailLimit = 16) {
       }
 
       return { cascadeId: normCid, steps };
+    });
+  } catch {
+    return null;
+  }
+}
+
+function formatSqliteStepWatermarkSig(idx, stepTypeNum, statusNum, metaLen) {
+  return `${Number(idx)}:${Number(stepTypeNum || 0)}:${Number(statusNum || 0)}:${Number(metaLen || 0)}`;
+}
+
+function formatSqliteGenWatermarkSig(idx, dataLen) {
+  return `${Number(idx)}:${Number(dataLen || 0)}`;
+}
+
+/**
+ * 面向 `cli-statusline.mjs` 的增量 / 分片 / 尾部 SQLite 轨迹读取器：
+ * 1. 通过主键索引 `ORDER BY idx ASC/DESC LIMIT 1` 与边界指纹校验（`O(log N)`，不扫 `COUNT(*)` / `MIN()+MAX()`），
+ *    仅读取 `steps WHERE idx > afterStepIdx` 与 `gen_metadata WHERE idx > afterGenIdx`；
+ * 2. 历史步骤完全跳过 `USER_INPUT` / `PLANNER_RESPONSE` 的 `step_payload` BLOB 与完整 `contextBreakdown` 解码，
+ *    仅在末尾活体窗口（`payloadTailCount`）与异常/生图步骤上按需读取载荷；
+ * 3. 支持 `genLimit` / `stepLimit` 分片回填与 `tailOnly` 极速尾部读取，确保超大会话库（1GB+）永不触发 CLI 5s 超时 `SIGKILL`。
+ *
+ * @param {string} dbFilePath
+ * @param {{
+ *   cascadeId?: string,
+ *   afterStepIdx?: number,
+ *   afterGenIdx?: number,
+ *   genLimit?: number,
+ *   stepLimit?: number,
+ *   tailOnly?: boolean,
+ *   tailStepLimit?: number,
+ *   tailGenLimit?: number,
+ *   payloadTailCount?: number,
+ *   includeLastBreakdown?: boolean,
+ *   verifyWatermark?: {
+ *     minStepIdx: number,
+ *     settledStepIdx: number,
+ *     settledStepSig: string,
+ *     minGenIdx: number,
+ *     settledGenIdx: number,
+ *     settledGenSig: string,
+ *     genesisSig: string,
+ *   } | null,
+ * }} [options={}]
+ */
+export function readLocalSqliteStatuslineSlice(dbFilePath, options = {}) {
+  if (!dbFilePath || !existsSync(dbFilePath)) return null;
+  const DatabaseSync = getNodeSqliteDatabaseSync();
+  if (!DatabaseSync) return null;
+
+  let normCid = String(options?.cascadeId || '')
+    .trim()
+    .toLowerCase();
+  if (!normCid) {
+    const stem = basename(dbFilePath).replace(/\.db$/i, '').trim().toLowerCase();
+    if (UUID_FILE_RE.test(stem)) {
+      normCid = stem;
+    }
+  }
+
+  const tailOnly = Boolean(options?.tailOnly);
+  const afterStepIdx = Number.isFinite(Number(options?.afterStepIdx))
+    ? Number(options.afterStepIdx)
+    : -1;
+  const afterGenIdx = Number.isFinite(Number(options?.afterGenIdx))
+    ? Number(options.afterGenIdx)
+    : -1;
+  const genLimit = Number(options?.genLimit) > 0 ? Math.floor(Number(options.genLimit)) : 0;
+  const stepLimit = Number(options?.stepLimit) > 0 ? Math.floor(Number(options.stepLimit)) : 0;
+  const tailStepLimit = Math.max(1, Math.min(256, Math.floor(Number(options?.tailStepLimit) || 64)));
+  const tailGenLimit = Math.max(1, Math.min(128, Math.floor(Number(options?.tailGenLimit) || 48)));
+  const payloadTailCount = Math.max(0, Math.min(64, Math.floor(Number(options?.payloadTailCount ?? 16))));
+  const includeLastBreakdown = options?.includeLastBreakdown !== false;
+  const verifyWatermark = options?.verifyWatermark || null;
+
+  try {
+    return withReadOnlySqliteDb(dbFilePath, (db) => {
+      let trajectoryType = 0;
+      try {
+        const metaRow = db
+          .prepare('SELECT cascade_id, trajectory_type FROM trajectory_meta LIMIT 1')
+          .get();
+        if (!normCid && metaRow?.cascade_id) {
+          normCid = String(metaRow.cascade_id).trim().toLowerCase();
+        }
+        trajectoryType = Number(metaRow?.trajectory_type || 0);
+      } catch {
+        // 兼容不含 trajectory_meta 表的精简库
+      }
+      const isSideQuestion = trajectoryType === 22;
+
+      let parentConversationId = '';
+      let rootConversationId = '';
+      try {
+        const blobRow = db
+          .prepare("SELECT data FROM trajectory_metadata_blob WHERE id = 'main' LIMIT 1")
+          .get();
+        const blobBuf = toUint8Array(blobRow?.data);
+        if (blobBuf && blobBuf.length > 0) {
+          const tm = decodeProtoTrajectoryMetadataSlice(blobBuf, { off: 0 }, blobBuf.length);
+          parentConversationId = tm.parentConversationId || '';
+          rootConversationId = tm.rootConversationId || '';
+        }
+      } catch {
+        // 兼容不含 trajectory_metadata_blob 表的精简库
+      }
+
+      let minStepIdx = -1;
+      let maxStepIdx = -1;
+      try {
+        // Use separate ASC/DESC LIMIT 1 queries so SQLite hits the INTEGER PRIMARY KEY B-tree
+        // endpoints in O(log N) instead of falling back to a full table scan on MIN()+MAX().
+        const minRow = db.prepare('SELECT idx FROM steps ORDER BY idx ASC LIMIT 1').get();
+        const maxRow = db.prepare('SELECT idx FROM steps ORDER BY idx DESC LIMIT 1').get();
+        if (maxRow && maxRow.idx !== null && maxRow.idx !== undefined) {
+          minStepIdx = minRow && minRow.idx !== null && minRow.idx !== undefined ? Number(minRow.idx) : Number(maxRow.idx);
+          maxStepIdx = Number(maxRow.idx);
+        }
+      } catch {
+        return null;
+      }
+
+      let minGenIdx = -1;
+      let maxGenIdx = -1;
+      let hasGenTable = true;
+      try {
+        const minGRow = db.prepare('SELECT idx FROM gen_metadata ORDER BY idx ASC LIMIT 1').get();
+        const maxGRow = db.prepare('SELECT idx FROM gen_metadata ORDER BY idx DESC LIMIT 1').get();
+        if (maxGRow && maxGRow.idx !== null && maxGRow.idx !== undefined) {
+          minGenIdx =
+            minGRow && minGRow.idx !== null && minGRow.idx !== undefined
+              ? Number(minGRow.idx)
+              : Number(maxGRow.idx);
+          maxGenIdx = Number(maxGRow.idx);
+        }
+      } catch {
+        hasGenTable = false;
+      }
+
+      const bounds = { minStepIdx, maxStepIdx, minGenIdx, maxGenIdx };
+      if (maxStepIdx < 0) {
+        return {
+          validWatermark: true,
+          empty: true,
+          cascadeId: normCid,
+          parentConversationId,
+          rootConversationId,
+          trajectoryType,
+          isSideQuestion,
+          bounds,
+          genesisSig: '',
+          fetchedMaxStepIdx: -1,
+          fetchedMaxGenIdx: -1,
+          reachedEnd: true,
+          steps: [],
+          genRecords: [],
+        };
+      }
+
+      let genesisSig = '';
+      try {
+        const gStep = db
+          .prepare(
+            'SELECT idx, step_type, status, LENGTH(metadata) AS meta_len FROM steps WHERE idx = ?'
+          )
+          .get(minStepIdx);
+        if (gStep) {
+          genesisSig = formatSqliteStepWatermarkSig(
+            gStep.idx,
+            gStep.step_type,
+            gStep.status,
+            gStep.meta_len
+          );
+        }
+      } catch {
+        genesisSig = '';
+      }
+
+      if (verifyWatermark && typeof verifyWatermark === 'object') {
+        let valid =
+          Number(verifyWatermark.minStepIdx) === minStepIdx &&
+          maxStepIdx >= Number(verifyWatermark.settledStepIdx) &&
+          String(verifyWatermark.genesisSig || '') === genesisSig;
+        if (valid && Number(verifyWatermark.settledStepIdx) >= 0) {
+          const wmStep = db
+            .prepare(
+              'SELECT idx, step_type, status, LENGTH(metadata) AS meta_len FROM steps WHERE idx = ?'
+            )
+            .get(Number(verifyWatermark.settledStepIdx));
+          const actualSig = wmStep
+            ? formatSqliteStepWatermarkSig(
+                wmStep.idx,
+                wmStep.step_type,
+                wmStep.status,
+                wmStep.meta_len
+              )
+            : '';
+          if (!actualSig || actualSig !== String(verifyWatermark.settledStepSig || '')) {
+            valid = false;
+          }
+        }
+        if (valid && Number(verifyWatermark.settledGenIdx) >= 0) {
+          if (
+            !hasGenTable ||
+            Number(verifyWatermark.minGenIdx) !== minGenIdx ||
+            maxGenIdx < Number(verifyWatermark.settledGenIdx)
+          ) {
+            valid = false;
+          } else {
+            const wmGen = db
+              .prepare('SELECT idx, LENGTH(data) AS data_len FROM gen_metadata WHERE idx = ?')
+              .get(Number(verifyWatermark.settledGenIdx));
+            const actualGenSig = wmGen
+              ? formatSqliteGenWatermarkSig(wmGen.idx, wmGen.data_len)
+              : '';
+            if (!actualGenSig || actualGenSig !== String(verifyWatermark.settledGenSig || '')) {
+              valid = false;
+            }
+          }
+        }
+        if (!valid) {
+          return {
+            validWatermark: false,
+            empty: false,
+            cascadeId: normCid,
+            parentConversationId,
+            rootConversationId,
+            trajectoryType,
+            isSideQuestion,
+            bounds,
+            genesisSig,
+            fetchedMaxStepIdx: -1,
+            fetchedMaxGenIdx: -1,
+            reachedEnd: false,
+            steps: [],
+            genRecords: [],
+          };
+        }
+      }
+
+      let genRows = [];
+      let stepRows = [];
+      let fetchedMaxGenIdx = afterGenIdx;
+      let fetchedMaxStepIdx = afterStepIdx;
+      let reachedEnd = false;
+
+      if (tailOnly) {
+        stepRows = db
+          .prepare('SELECT idx, step_type, status, metadata FROM steps ORDER BY idx DESC LIMIT ?')
+          .all(tailStepLimit)
+          .reverse();
+        if (hasGenTable && maxGenIdx >= 0) {
+          genRows = db
+            .prepare('SELECT idx, data FROM gen_metadata ORDER BY idx DESC LIMIT ?')
+            .all(tailGenLimit)
+            .reverse();
+        }
+        fetchedMaxStepIdx = maxStepIdx;
+        fetchedMaxGenIdx = maxGenIdx;
+        reachedEnd = true;
+      } else {
+        if (hasGenTable && maxGenIdx >= 0 && afterGenIdx < maxGenIdx) {
+          genRows =
+            genLimit > 0
+              ? db
+                  .prepare('SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx ASC LIMIT ?')
+                  .all(afterGenIdx, genLimit)
+              : db
+                  .prepare('SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx ASC')
+                  .all(afterGenIdx);
+        }
+        if (genRows.length > 0) {
+          fetchedMaxGenIdx = Number(genRows[genRows.length - 1].idx);
+        }
+      }
+
+      let rawLastGenSig = '';
+      if (genRows.length > 0) {
+        const lastRawGen = genRows[genRows.length - 1];
+        rawLastGenSig = formatSqliteGenWatermarkSig(
+          lastRawGen.idx,
+          Number(lastRawGen.data?.byteLength || 0)
+        );
+      }
+
+      const ownGenRecords = [];
+      const tailRawGenStart = Math.max(0, genRows.length - 16);
+      let maxGenStepRef = -1;
+
+      for (let i = 0; i < (genRows || []).length; i += 1) {
+        const row = genRows[i];
+        if (!row?.data) continue;
+        const rowIdx = Number(row.idx);
+        const dataLen = Number(row.data.byteLength || 0);
+        try {
+          const decoded = decodeProtoGeneratorMeta(row.data, false);
+          if (!decoded) continue;
+          const gmCid = String(decoded.extraMeta?.cascade_id || '')
+            .trim()
+            .toLowerCase();
+          if (gmCid && normCid && gmCid !== normCid) {
+            continue;
+          }
+          if (!rootConversationId && decoded.extraMeta?.root_cascade_id) {
+            rootConversationId = String(decoded.extraMeta.root_cascade_id).trim().toLowerCase();
+          }
+          if (!parentConversationId && decoded.extraMeta?.parent_cascade_id) {
+            parentConversationId = String(decoded.extraMeta.parent_cascade_id).trim().toLowerCase();
+          }
+          for (const sIdx of decoded.stepIndices || []) {
+            const numIdx = Number(sIdx);
+            if (Number.isFinite(numIdx) && numIdx > maxGenStepRef) {
+              maxGenStepRef = numIdx;
+            }
+          }
+          ownGenRecords.push({
+            idx: rowIdx,
+            dataLen,
+            rawData: i >= tailRawGenStart ? row.data : null,
+            gm: decoded,
+          });
+        } catch {
+          // 忽略单条损坏的 generatorMetadata
+        }
+      }
+
+      if (!tailOnly) {
+        const genReachedEnd = !hasGenTable || maxGenIdx < 0 || fetchedMaxGenIdx >= maxGenIdx;
+        if (!genReachedEnd) {
+          if (maxGenStepRef > afterStepIdx) {
+            const upperStep = Math.min(maxStepIdx, maxGenStepRef);
+            stepRows = db
+              .prepare(
+                'SELECT idx, step_type, status, metadata FROM steps WHERE idx > ? AND idx <= ? ORDER BY idx ASC'
+              )
+              .all(afterStepIdx, upperStep);
+          } else {
+            stepRows = [];
+          }
+        } else if (stepLimit > 0) {
+          stepRows = db
+            .prepare(
+              'SELECT idx, step_type, status, metadata FROM steps WHERE idx > ? ORDER BY idx ASC LIMIT ?'
+            )
+            .all(afterStepIdx, stepLimit);
+        } else {
+          stepRows = db
+            .prepare('SELECT idx, step_type, status, metadata FROM steps WHERE idx > ? ORDER BY idx ASC')
+            .all(afterStepIdx);
+        }
+        if (stepRows.length > 0) {
+          fetchedMaxStepIdx = Number(stepRows[stepRows.length - 1].idx);
+        }
+        reachedEnd = genReachedEnd && fetchedMaxStepIdx >= maxStepIdx;
+      }
+
+      if (includeLastBreakdown && (tailOnly || reachedEnd) && ownGenRecords.length > 0) {
+        let foundUnindexedBreakdown = false;
+        for (let i = ownGenRecords.length - 1; i >= 0; i -= 1) {
+          const rec = ownGenRecords[i];
+          if (!rec.rawData) break;
+          if (foundUnindexedBreakdown && Number(rec.rawData.byteLength || 0) <= 2048) {
+            continue;
+          }
+          try {
+            const fullDecoded = decodeProtoGeneratorMeta(rec.rawData, true);
+            if (fullDecoded) {
+              rec.gm = fullDecoded;
+              if (hasContextBreakdownPayload(fullDecoded.chatModel)) {
+                if (Array.isArray(fullDecoded.stepIndices) && fullDecoded.stepIndices.length > 0) {
+                  break;
+                }
+                foundUnindexedBreakdown = true;
+              }
+            }
+          } catch {
+            // 保留轻量版本
+          }
+        }
+      }
+
+      const genRecords = [];
+      const genByStep = new Map();
+      for (const rec of ownGenRecords) {
+        const gmItem = {
+          stepIndices: rec.gm.stepIndices,
+          ...(rec.gm.chatModel ? { chatModel: rec.gm.chatModel } : {}),
+          ...(rec.gm.plannerConfig ? { plannerConfig: rec.gm.plannerConfig } : {}),
+        };
+        genRecords.push({
+          idx: rec.idx,
+          dataLen: rec.dataLen,
+          sig: formatSqliteGenWatermarkSig(rec.idx, rec.dataLen),
+          gm: gmItem,
+        });
+        for (const sIdx of rec.gm.stepIndices || []) {
+          genByStep.set(Number(sIdx), gmItem);
+        }
+      }
+
+      const rawLastStep = stepRows.length > 0 ? stepRows[stepRows.length - 1] : null;
+      const rawLastStepSig = rawLastStep
+        ? formatSqliteStepWatermarkSig(
+            rawLastStep.idx,
+            rawLastStep.step_type,
+            rawLastStep.status,
+            Number(rawLastStep.metadata?.byteLength || 0)
+          )
+        : '';
+
+      const ownStepRecords = [];
+      for (const row of stepRows || []) {
+        const idx = Number.isFinite(Number(row?.idx)) ? Number(row.idx) : ownStepRecords.length;
+        const stepTypeNum = Number(row?.step_type || 0);
+        const statusNum = Number(row?.status || 0);
+        const metaLen = Number(row?.metadata?.byteLength || 0);
+        let metadata = { sourceTrajectoryStepInfo: { stepIndex: idx } };
+        if (metaLen > 0) {
+          try {
+            metadata = decodeProtoStepMeta(row.metadata, idx);
+          } catch {
+            // 忽略单步元数据解码异常
+          }
+        }
+        const originCid = String(metadata.sourceTrajectoryStepInfo?.cascadeId || '')
+          .trim()
+          .toLowerCase();
+        if (originCid && normCid && originCid !== normCid) {
+          continue;
+        }
+        ownStepRecords.push({ idx, stepTypeNum, statusNum, metaLen, metadata });
+      }
+
+      const liveTailStart =
+        payloadTailCount > 0 && (tailOnly || reachedEnd)
+          ? Math.max(0, ownStepRecords.length - payloadTailCount)
+          : ownStepRecords.length;
+      const payloadIndices = [];
+      for (let i = 0; i < ownStepRecords.length; i += 1) {
+        const rec = ownStepRecords[i];
+        const inLiveTail = i >= liveTailStart;
+        const isGenImg =
+          rec.stepTypeNum === 91 ||
+          (rec.stepTypeNum === 132 && isGenerateImageToolName(rec.metadata?.toolCall?.name));
+        if (
+          rec.stepTypeNum === 17 ||
+          isGenImg ||
+          (inLiveTail && (rec.stepTypeNum !== 132 || !rec.metadata?.toolCall?.argumentsJson))
+        ) {
+          payloadIndices.push(rec.idx);
+        }
+      }
+
+      const payloadByIdx = new Map();
+      if (payloadIndices.length > 0) {
+        try {
+          for (let off = 0; off < payloadIndices.length; off += SQLITE_IN_CHUNK_SIZE) {
+            const batch = payloadIndices.slice(off, off + SQLITE_IN_CHUNK_SIZE);
+            const placeholders = batch.map(() => '?').join(',');
+            const pRows = db
+              .prepare(`SELECT idx, step_payload FROM steps WHERE idx IN (${placeholders})`)
+              .all(...batch);
+            for (const pRow of pRows || []) {
+              if (pRow?.step_payload && pRow.step_payload.byteLength > 0) {
+                payloadByIdx.set(Number(pRow.idx), pRow.step_payload);
+              }
+            }
+          }
+        } catch {
+          // 兼容不含 step_payload 列的旧表
+        }
+      }
+
+      const steps = [];
+      for (let i = 0; i < ownStepRecords.length; i += 1) {
+        const rec = ownStepRecords[i];
+        const inLiveTail = i >= liveTailStart;
+        const isInvSub =
+          rec.stepTypeNum === 127 ||
+          (rec.stepTypeNum === 132 && isInvokeSubagentToolName(rec.metadata?.toolCall?.name));
+        const isGenImg =
+          rec.stepTypeNum === 91 ||
+          (rec.stepTypeNum === 132 && isGenerateImageToolName(rec.metadata?.toolCall?.name));
+
+        let type = '';
+        if (isInvSub) {
+          type = 'CORTEX_STEP_TYPE_INVOKE_SUBAGENT';
+        } else if (isGenImg) {
+          type = 'CORTEX_STEP_TYPE_GENERATE_IMAGE';
+        } else if (rec.stepTypeNum === 132 && inLiveTail) {
+          type = mapRunningGenericToolStepType(rec.metadata?.toolCall?.name);
+        } else {
+          type = decodeProtoStepTypeEnum(rec.stepTypeNum);
+        }
+        const status = decodeProtoStepStatusEnum(rec.statusNum);
+        const metadata = rec.metadata;
+        const stepIdx = metadata.sourceTrajectoryStepInfo?.stepIndex ?? rec.idx;
+        const gm = genByStep.get(Number(stepIdx));
+        if (metadata.modelUsage && gm?.chatModel?.model && !metadata.modelUsage.model) {
+          metadata.modelUsage.model = gm.chatModel.model;
+        }
+
+        const stepObj = {
+          idx: rec.idx,
+          stepTypeNum: rec.stepTypeNum,
+          statusNum: rec.statusNum,
+          metaLen: rec.metaLen,
+          watermarkSig: formatSqliteStepWatermarkSig(
+            rec.idx,
+            rec.stepTypeNum,
+            rec.statusNum,
+            rec.metaLen
+          ),
+          type,
+          status,
+          metadata,
+        };
+        const rawPayload = payloadByIdx.get(rec.idx);
+        if (rawPayload) {
+          try {
+            const decodedPayload = decodeProtoSelectiveStepPayload(rawPayload, {
+              stepTypeNum: rec.stepTypeNum,
+              isInvokeSubagent: isInvSub,
+              isGenerateImage: isGenImg,
+              includeSystemMessage: false,
+              keepFullText: inLiveTail,
+            });
+            if (decodedPayload.userInput) stepObj.userInput = decodedPayload.userInput;
+            if (decodedPayload.plannerResponse) stepObj.plannerResponse = decodedPayload.plannerResponse;
+            if (decodedPayload.errorMessage) stepObj.errorMessage = decodedPayload.errorMessage;
+            if (decodedPayload.invokeSubagent) stepObj.invokeSubagent = decodedPayload.invokeSubagent;
+            if (decodedPayload.generateImage) stepObj.generateImage = decodedPayload.generateImage;
+          } catch {
+            // 忽略单步载荷解析异常
+          }
+        }
+        steps.push(stepObj);
+      }
+
+      return {
+        validWatermark: true,
+        empty: false,
+        cascadeId: normCid,
+        parentConversationId,
+        rootConversationId,
+        trajectoryType,
+        isSideQuestion,
+        bounds,
+        genesisSig,
+        fetchedMaxStepIdx,
+        fetchedMaxGenIdx,
+        rawLastStepSig,
+        rawLastGenSig,
+        reachedEnd,
+        steps,
+        genRecords,
+      };
     });
   } catch {
     return null;
